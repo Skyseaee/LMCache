@@ -51,20 +51,26 @@ class LMCacheBypassLookupClient(LookupClientInterface):
 
     def lookup(
         self,
-        token_ids: Union[torch.Tensor, list[int]],
         lookup_id: str,
+        token_ids: Optional[Union[torch.Tensor, list[int]]] = None,
         request_configs: Optional[dict] = None,
+        hashes: Optional[list[int]] = None,
+        offsets: Optional[list[int]] = None,
     ) -> Optional[int]:
         try:
             if not self.enable_blending:
-                # Process tokens to get hashes and offsets
-                hashes = []
-                offsets = []
-                for start, end, key in self.token_database.process_tokens(
-                    token_ids, make_key=False
-                ):
-                    hashes.append(key)
-                    offsets.append(end - start)
+                if hashes is None or offsets is None:
+                    assert token_ids is not None, (
+                        "token_ids must be provided when hashes/offsets are omitted."
+                    )
+                    # Process tokens to get hashes and offsets
+                    hashes = []
+                    offsets = []
+                    for start, end, key in self.token_database.process_tokens(
+                        token_ids, make_key=False
+                    ):
+                        hashes.append(key)
+                        offsets.append(end - start)
                 if not hashes:
                     return 0
 
@@ -77,6 +83,9 @@ class LMCacheBypassLookupClient(LookupClientInterface):
                     request_configs=request_configs,
                 )
             else:
+                assert token_ids is not None, (
+                    "token_ids must be provided for blending lookup."
+                )
                 # For blending mode, pass tokens directly
                 result = self.lmcache_engine.lookup(
                     tokens=token_ids,

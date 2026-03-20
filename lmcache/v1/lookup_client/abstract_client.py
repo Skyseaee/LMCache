@@ -27,9 +27,11 @@ class LookupClientInterface(metaclass=abc.ABCMeta):
     @abc.abstractmethod
     def lookup(
         self,
-        token_ids: Union[torch.Tensor, list[int]],
         lookup_id: str,
+        token_ids: Optional[Union[torch.Tensor, list[int]]] = None,
         request_configs: Optional[dict] = None,
+        hashes: Optional[list[int]] = None,
+        offsets: Optional[list[int]] = None,
     ) -> Optional[int]:
         """
         Perform lookup for the given token IDs.
@@ -40,12 +42,17 @@ class LookupClientInterface(metaclass=abc.ABCMeta):
         and tokens that are already computed by the caller.
 
         Args:
-            token_ids: The token IDs to lookup
+            token_ids: The token IDs to lookup. Optional when `hashes` and
+            `offsets` are provided explicitly.
 
             lookup_id: The lookup ID to associate with the lookup
 
             request_configs: The configs of the request,
             includes tags and the other configs
+
+            hashes: Optional precomputed prefix hashes to lookup.
+
+            offsets: Optional logical token lengths for each precomputed hash.
 
         Returns:
             The number of tokens that exist inside LMCache.

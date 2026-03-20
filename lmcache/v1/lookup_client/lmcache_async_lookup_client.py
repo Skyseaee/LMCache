@@ -192,17 +192,23 @@ class LMCacheAsyncLookupClient(LookupClientInterface):
     # TODO(Jiayi): Consider batching here
     def lookup(
         self,
-        token_ids: Union[torch.Tensor, list[int]],
         lookup_id: str,
+        token_ids: Optional[Union[torch.Tensor, list[int]]] = None,
         request_configs: Optional[dict] = None,
+        hashes: Optional[list[int]] = None,
+        offsets: Optional[list[int]] = None,
     ) -> Optional[int]:
-        hashes: list[int] = []
-        offsets = []
-        for start, end, hash_val in self.token_database.process_tokens(
-            token_ids, make_key=False
-        ):
-            hashes.append(hash_val)  # type: ignore[arg-type]
-            offsets.append(end - start)
+        if hashes is None or offsets is None:
+            assert token_ids is not None, (
+                "token_ids must be provided when hashes/offsets are omitted."
+            )
+            hashes = []
+            offsets = []
+            for start, end, hash_val in self.token_database.process_tokens(
+                token_ids, make_key=False
+            ):
+                hashes.append(hash_val)  # type: ignore[arg-type]
+                offsets.append(end - start)
 
         # Create structured message
         msg = LookupRequestMsg(

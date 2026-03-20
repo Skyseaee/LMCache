@@ -204,6 +204,9 @@ class TokenDatabase(metaclass=abc.ABCMeta):
 
         raise NotImplementedError
 
+    def _get_init_hash(self) -> int:
+        return NONE_HASH
+
     def _make_key_by_hash(
         self, chunk_hash: int, request_configs: Optional[dict] = None
     ):
@@ -219,6 +222,14 @@ class TokenDatabase(metaclass=abc.ABCMeta):
             self.metadata.kv_dtype,
             request_configs,
         )
+
+    def make_key_by_hash(
+        self,
+        chunk_hash: int,
+        request_configs: Optional[dict] = None,
+    ) -> CacheEngineKey:
+        """Build a cache engine key from a precomputed prefix hash."""
+        return self._make_key_by_hash(chunk_hash, request_configs)
 
     def _canonicalize_hash_inputs(
         self,
@@ -265,6 +276,15 @@ class TokenDatabase(metaclass=abc.ABCMeta):
 
         return self.hash_func((canon_prefix, canon_tokens, canon_extra))
 
+    def hash_tokens(
+        self,
+        tokens: Union[torch.Tensor, List[int]],
+        prefix_hash: Optional[int] = None,
+        extra_keys: Optional[list[Any]] = None,
+    ) -> int:
+        """Hash a token slice on top of an existing prefix hash."""
+        return self._hash_tokens(tokens, prefix_hash, extra_keys)
+
 
 class ChunkedTokenDatabase(TokenDatabase):
     def __init__(
@@ -301,6 +321,10 @@ class ChunkedTokenDatabase(TokenDatabase):
 
     def _get_init_hash(self) -> int:
         return NONE_HASH
+
+    def get_init_hash(self) -> int:
+        """Return the sentinel hash used before any token is processed."""
+        return self._get_init_hash()
 
     def _chunk_tokens(
         self,

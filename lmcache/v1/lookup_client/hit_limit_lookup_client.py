@@ -39,18 +39,27 @@ class HitLimitLookupClient(LookupClientInterface):
 
     def lookup(
         self,
-        token_ids: Union[torch.Tensor, list[int]],
         lookup_id: str,
+        token_ids: Optional[Union[torch.Tensor, list[int]]] = None,
         request_configs: Optional[dict] = None,
+        hashes: Optional[list[int]] = None,
+        offsets: Optional[list[int]] = None,
     ) -> Optional[int]:
         # get real hit tokens
         result = self.actual_lookup_client.lookup(
-            token_ids,
             lookup_id,
-            request_configs,
+            token_ids=token_ids,
+            request_configs=request_configs,
+            hashes=hashes,
+            offsets=offsets,
         )
         if result is not None:
-            total_tokens_length = len(token_ids)
+            total_tokens_length = (
+                len(token_ids)
+                if token_ids is not None
+                else sum(offsets) if offsets is not None
+                else 0
+            )
             assert result <= total_tokens_length
             current_hit_ratio = 0.0
             if total_tokens_length > 0:

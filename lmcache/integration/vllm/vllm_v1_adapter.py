@@ -65,6 +65,8 @@ class LoadSpec:
     lmcache_cached_tokens: int
     # Whether the scheduler allow us to load the tokens
     can_load: bool
+    # Alignment boundary used by vLLM Mamba align mode, if enabled.
+    mamba_alignment_tokens: Optional[int] = None
 
 
 @dataclass
@@ -87,6 +89,52 @@ class DisaggSpec:
 
 
 tmp_disagg_tracker: dict[str, DisaggSpec] = {}
+
+
+def _normalize_block_id_groups(
+    block_ids: Union[None, tuple[list[int], ...], list[int], list[list[int]]],
+) -> tuple[list[int], ...]:
+    """Normalize vLLM block id containers into per-group block lists."""
+    if block_ids is None:
+        return tuple()
+    if isinstance(block_ids, tuple):
+        return tuple(list(group) for group in block_ids)
+    if isinstance(block_ids, list):
+        if len(block_ids) == 0:
+            return ([],)
+        if isinstance(block_ids[0], list):
+            return tuple(list(group) for group in block_ids)
+        return (list(block_ids),)
+    raise ValueError(f"Unsupported block_ids container: {type(block_ids)}")
+
+
+def _build_slot_mapping_from_block_ids(
+    block_ids: list[int],
+    block_size: int,
+    token_count: int,
+) -> torch.Tensor:
+    """Expand block IDs into token-level slot mapping.
+
+    Negative block IDs are treated as null/dummy blocks and expanded to `-1`
+    slots so they remain harmless outside any active transfer range.
+    """
+    if token_count <= 0:
+        return torch.empty(0, dtype=torch.long)
+
+    slots: list[int] = []
+    for block_id in block_ids:
+        if block_id < 0:
+            slots.extend([-1] * block_size)
+        else:
+            base_slot = block_id * block_size
+            slots.extend(range(base_slot, base_slot + block_size))
+        if len(slots) >= token_count:
+            break
+
+    if len(slots) < token_count:
+        slots.extend([-1] * (token_count - len(slots)))
+
+    return torch.tensor(slots[:token_count], dtype=torch.long)
 
 
 def extract_request_configs(sampling_params: SamplingParams) -> Optional[dict]:
@@ -115,6 +163,8 @@ class RequestTracker:
     # The block ids that has been allocated so far
     # NOTE: allocated blocks could be more than the number of tokens
     allocated_block_ids: list[int]
+    # Per-KV-group block ids as reported by vLLM.
+    group_block_ids: tuple[list[int], ...]
 
     # The number of tokens that has been saved
     num_saved_tokens: int = 0
@@ -161,20 +211,8 @@ class RequestTracker:
         # tuple[list[int]]
         # Need to check the type of request.block_ids
 
-        unfolded_block_ids = []
-
-        if not isinstance(new_request.block_ids[0], list):
-            unfolded_block_ids = new_request.block_ids.copy()
-        else:
-            # According to the vLLM code
-            # (https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/
-            # sched/scheduler.py#L943),
-            # only one KVCacheGroup is supported in connector for now.
-
-            # TODO: Please support multiple KVCacheGroup in connector.
-            # NOTE: Also, `update` method in RequestTracker should be
-            # updated accordingly.
-            unfolded_block_ids = new_request.block_ids[0].copy()
+        group_block_ids = _normalize_block_id_groups(new_request.block_ids)
+        unfolded_block_ids = group_block_ids[0].copy() if group_block_ids else []
 
         # NOTE: Initialized in `update_state_after_alloc`
         disagg_spec = tmp_disagg_tracker.pop(new_request.req_id, None)
@@ -188,6 +226,7 @@ class RequestTracker:
             prompt_len=len(new_request.prompt_token_ids),
             token_ids=new_request.prompt_token_ids[:num_tokens_to_compute].copy(),
             allocated_block_ids=unfolded_block_ids,
+            group_block_ids=group_block_ids,
             num_saved_tokens=lmcache_cached_tokens,
             disagg_spec=disagg_spec,
             mm_hashes=mm_hashes,
@@ -214,32 +253,18 @@ class RequestTracker:
         restore token_ids for preempted requests to ensure chunk keys match
         """
 
-        if new_block_ids is None:
-            # https://github.com/vllm-project/vllm/commit/
-            # b029de9902aa3ac58806c8c17776c7074175b6db#
-            # diff-cafd89ce8a698a56acb24ada62831cbc7a980782f78a52d1742ba238031f296cL94
-            new_block_ids = []
-        elif len(new_block_ids) == 0:
-            new_block_ids = []
-        elif isinstance(new_block_ids, tuple):
-            new_block_ids = new_block_ids[0]
-        elif isinstance(new_block_ids, list):
-            # If input is a list, flatten it to handle potential nesting.
-            # This also correctly processes already-flat lists.
-            new_block_ids = [
-                i
-                for elem in new_block_ids
-                for i in (elem if isinstance(elem, list) else [elem])
-            ]
-        else:
-            raise ValueError(f"Unsupported new_block_ids type {type(new_block_ids)}")
+        normalized_group_block_ids = _normalize_block_id_groups(new_block_ids)
+        flattened_block_ids = (
+            normalized_group_block_ids[0].copy() if normalized_group_block_ids else []
+        )
 
         if preempted:
             assert all_token_ids is not None, (
                 f"Preempted request {self.req_id} has no all_token_ids"
             )
             # the block ids will change after preemption
-            self.allocated_block_ids = new_block_ids
+            self.allocated_block_ids = flattened_block_ids
+            self.group_block_ids = normalized_group_block_ids
             # reset the number of saved tokens
             self.num_saved_tokens = lmcache_cached_tokens
             num_computed_tokens = max(lmcache_cached_tokens, vllm_cached_tokens)
@@ -254,7 +279,28 @@ class RequestTracker:
             )
             self.token_ids = all_token_ids[:num_tokens_needed]
         else:
-            self.allocated_block_ids.extend(new_block_ids)
+            self.allocated_block_ids.extend(flattened_block_ids)
+            if not self.group_block_ids:
+                self.group_block_ids = normalized_group_block_ids
+            elif normalized_group_block_ids:
+                merged_group_block_ids: list[list[int]] = []
+                max_groups = max(
+                    len(self.group_block_ids),
+                    len(normalized_group_block_ids),
+                )
+                for group_idx in range(max_groups):
+                    existing = (
+                        self.group_block_ids[group_idx]
+                        if group_idx < len(self.group_block_ids)
+                        else []
+                    )
+                    new_group = (
+                        normalized_group_block_ids[group_idx]
+                        if group_idx < len(normalized_group_block_ids)
+                        else []
+                    )
+                    merged_group_block_ids.append(existing + new_group)
+                self.group_block_ids = tuple(merged_group_block_ids)
             self.token_ids.extend(new_token_ids)
 
         # When a request is scheduled again, and the number of new tokens
@@ -272,6 +318,11 @@ class ReqMeta:
     token_ids: list[int]  # torch.Tensor
     # Slot mapping
     slot_mapping: torch.Tensor
+    # Per-KV-group block ids and slot mappings.
+    group_block_ids: tuple[list[int], ...] = tuple()
+    group_slot_mappings: tuple[torch.Tensor, ...] = tuple()
+    group_block_sizes: tuple[int, ...] = tuple()
+    mamba_group_indices: tuple[int, ...] = tuple()
 
     # Whether is last prefill or not
     is_last_prefill: bool = False
@@ -293,6 +344,8 @@ class ReqMeta:
         load_spec: Optional[LoadSpec] = None,
         discard_partial_chunks: bool = True,
         save_decode_cache: bool = False,
+        group_block_sizes: Optional[tuple[int, ...]] = None,
+        mamba_group_indices: tuple[int, ...] = tuple(),
     ) -> Optional["ReqMeta"]:
         """Create the request metadata from a request tracker.
 
@@ -388,14 +441,11 @@ class ReqMeta:
                 block_size,
             )
 
-        block_ids = torch.tensor(tracker.allocated_block_ids, dtype=torch.long)
-        block_offsets = torch.arange(0, block_size, dtype=torch.long)
-        slot_mapping = (
-            block_offsets.reshape((1, block_size))
-            + block_ids.reshape((num_blocks, 1)) * block_size
+        slot_mapping = _build_slot_mapping_from_block_ids(
+            tracker.allocated_block_ids,
+            block_size,
+            len(token_ids),
         )
-
-        slot_mapping = slot_mapping.flatten()[: len(token_ids)]
         assert slot_mapping.dtype == torch.long  # TODO: this could be removed
 
         # For load operation: log if the request is scheduled to load
@@ -407,11 +457,34 @@ class ReqMeta:
                 tracker.req_id,
             )
 
+        normalized_group_block_sizes = group_block_sizes or tuple()
+        group_slot_mappings: list[torch.Tensor] = []
+        if tracker.group_block_ids and normalized_group_block_sizes:
+            for idx, group_blocks in enumerate(tracker.group_block_ids):
+                if idx >= len(normalized_group_block_sizes):
+                    break
+                group_block_size = normalized_group_block_sizes[idx]
+                group_token_count = min(
+                    len(token_ids),
+                    len(group_blocks) * group_block_size,
+                )
+                group_slot_mappings.append(
+                    _build_slot_mapping_from_block_ids(
+                        group_blocks,
+                        group_block_size,
+                        group_token_count,
+                    )
+                )
+
         # Note: We keep load_spec even when can_load=False to pass metrics to worker
         return ReqMeta(
             req_id=tracker.req_id,
             token_ids=token_ids,
             slot_mapping=slot_mapping,
+            group_block_ids=tracker.group_block_ids,
+            group_slot_mappings=tuple(group_slot_mappings),
+            group_block_sizes=normalized_group_block_sizes,
+            mamba_group_indices=mamba_group_indices,
             is_last_prefill=is_last_prefill,
             save_spec=save_spec,
             load_spec=load_spec,
@@ -542,6 +615,8 @@ class LMCacheConnectorV1Impl:
         self.load_specs: dict[str, LoadSpec] = {}
         self.kv_cache_manager: Optional["KVCacheManager"] = None
         self._request_trackers: dict[str, RequestTracker] = {}
+        self._lookup_aliases: dict[str, list[str]] = {}
+        self._hybrid_saved_reqs: set[str] = set()
 
         self._discard_partial_chunks = (
             vllm_config.kv_transfer_config.get_from_extra_config(
@@ -564,6 +639,59 @@ class LMCacheConnectorV1Impl:
         self.force_skip_save = bool(os.environ.get("LMCACHE_FORCE_SKIP_SAVE", False))
         self._requests_priority: dict[str, int] = {}
         self._invalid_block_ids: set[int] = set()
+
+        self.kv_cache_groups = (
+            list(vllm_config.kv_cache_config.kv_cache_groups)
+            if vllm_config.kv_cache_config is not None
+            else []
+        )
+        self.group_block_sizes: tuple[int, ...] = tuple(
+            group.kv_cache_spec.block_size for group in self.kv_cache_groups
+        )
+        self.group_layer_names: tuple[tuple[str, ...], ...] = tuple(
+            tuple(group.layer_names) for group in self.kv_cache_groups
+        )
+
+        # Identify Mamba align groups from kv_cache_config
+        self.mamba_layer_names: set[str] = set()
+        self.mamba_group_indices: set[int] = set()
+        self.mamba_group_alignment_tokens: dict[int, int] = {}
+        if vllm_config.kv_cache_config is not None:
+            from vllm.v1.kv_cache_interface import MambaSpec
+            for group_idx, kv_cache_group in enumerate(self.kv_cache_groups):
+                kv_cache_spec = kv_cache_group.kv_cache_spec
+                if isinstance(kv_cache_spec, MambaSpec):
+                    if kv_cache_spec.mamba_cache_mode != "align":
+                        logger.warning(
+                            "LMCache: Mamba layer '%s' mode '%s' not supported for remote KV, "
+                            "these layers will be skipped",
+                            kv_cache_group.layer_names,
+                            kv_cache_spec.mamba_cache_mode
+                        )
+                    else:
+                        alignment_tokens = self._get_mamba_alignment_tokens()
+                        self.mamba_group_indices.add(group_idx)
+                        self.mamba_group_alignment_tokens[group_idx] = (
+                            alignment_tokens
+                        )
+                        self.mamba_layer_names.update(kv_cache_group.layer_names)
+                        logger.info(
+                            "LMCache: Identified Mamba align layers: %s "
+                            "(alignment_tokens=%d)",
+                            kv_cache_group.layer_names,
+                            alignment_tokens,
+                        )
+
+        # Configuration for Mamba KV cache loading strategy
+        # If True: only load the last block (minimize transfer, sacrifice prefix caching)
+        # If False: load all remaining tokens (support full prefix caching)
+        self.mamba_last_chunk: bool = getattr(config, 'Mamba_last_chunk', False)
+        if self.mamba_layer_names:
+            logger.info(
+                "LMCache: Mamba last_chunk mode = %s (%s)",
+                self.mamba_last_chunk,
+                "minimize transfer" if self.mamba_last_chunk else "full prefix caching"
+            )
 
     def _check_legacy_register_kv_caches(self) -> None:
         """Check for legacy connector without register_kv_caches implementation."""
@@ -608,6 +736,320 @@ class LMCacheConnectorV1Impl:
     def lookup_server(self):
         """Get the lookup server from manager."""
         return self._manager.lookup_server
+
+    def _get_mamba_alignment_tokens(self) -> int:
+        """Return the alignment boundary used by vLLM Mamba align mode."""
+        return self.config.get_extra_config_value(
+            "mamba_alignment_tokens",
+            self._block_size,
+        )
+
+    def _round_down_mamba_hit_tokens(self, token_count: int) -> int:
+        """Clamp remote hits to the boundary Mamba align mode can reuse."""
+        if not self.mamba_group_indices:
+            return token_count
+        alignment_tokens = self._get_mamba_alignment_tokens()
+        if alignment_tokens <= 0:
+            return token_count
+        return token_count // alignment_tokens * alignment_tokens
+
+    def _get_group_kvcaches(
+        self,
+        group_idx: int,
+    ) -> list[torch.Tensor]:
+        """Return the KV cache tensors belonging to a single vLLM KV group."""
+        if group_idx >= len(self.group_layer_names):
+            return []
+        group_layer_names = self.group_layer_names[group_idx]
+        return [
+            self.kv_caches[layer_name]
+            for layer_name in group_layer_names
+            if layer_name in self.kv_caches
+        ]
+
+    def _get_group_lookup_id(self, req_id: str, group_idx: int) -> str:
+        return f"{req_id}:kv_group:{group_idx}"
+
+    def _register_lookup_aliases(self, req_id: str, aliases: list[str]) -> None:
+        self._lookup_aliases[req_id] = aliases
+
+    def _clear_lookup_aliases(self, req_id: str) -> None:
+        alias_ids = self._lookup_aliases.pop(req_id, [])
+        for alias_id in alias_ids:
+            if self.lookup_client is not None:
+                self.lookup_client.clear_lookup_status(alias_id)
+            if self.lmcache_engine is not None:
+                self.lmcache_engine.lookup_unpin(alias_id)
+
+    def _get_group_request_configs(
+        self,
+        base_request_configs: Optional[dict],
+        group_idx: int,
+    ) -> dict:
+        """Namespace cache keys by KV cache group to avoid cross-group aliasing."""
+        request_configs = dict(base_request_configs or {})
+        request_configs["lmcache.tag.kv_group"] = str(group_idx)
+        return request_configs
+
+    def _get_token_database(self):
+        if self.lookup_client is not None and hasattr(
+            self.lookup_client, "token_database"
+        ):
+            return self.lookup_client.token_database  # type: ignore[attr-defined]
+        assert self.lmcache_engine is not None
+        return self.lmcache_engine.token_database
+
+    def _get_mamba_checkpoint_lengths(
+        self,
+        total_tokens: int,
+        include_tail: bool = False,
+    ) -> list[int]:
+        """Return the logical prefix lengths where Mamba checkpoints may exist."""
+        if total_tokens <= 0:
+            return []
+
+        checkpoint_lengths: set[int] = set()
+        if self._lmcache_chunk_size > 0:
+            checkpoint_lengths.update(
+                range(self._lmcache_chunk_size, total_tokens + 1, self._lmcache_chunk_size)
+            )
+
+        alignment_tokens = self._get_mamba_alignment_tokens()
+        if alignment_tokens > 0:
+            checkpoint_lengths.update(
+                range(alignment_tokens, total_tokens + 1, alignment_tokens)
+            )
+
+        if include_tail:
+            checkpoint_lengths.add(total_tokens)
+
+        return sorted(length for length in checkpoint_lengths if length <= total_tokens)
+
+    def _build_mamba_checkpoint_hashes(
+        self,
+        token_ids: list[int],
+        include_tail: bool = False,
+        request_configs: Optional[dict] = None,
+    ) -> tuple[list[int], list[int]]:
+        """Build prefix hashes only at Mamba checkpoint frontiers."""
+        checkpoint_lengths = self._get_mamba_checkpoint_lengths(
+            len(token_ids),
+            include_tail=include_tail,
+        )
+        if not checkpoint_lengths:
+            return [], []
+        token_database = self._get_token_database()
+
+        prefix_hash = token_database.get_init_hash()
+        prev_length = 0
+        hashes: list[int] = []
+        logical_lengths: list[int] = []
+        for end in checkpoint_lengths:
+            token_chunk = token_ids[prev_length:end]
+            prefix_hash = token_database.hash_tokens(token_chunk, prefix_hash)
+            hashes.append(prefix_hash)
+            logical_lengths.append(end)
+            prev_length = end
+        return hashes, logical_lengths
+
+    def _build_mamba_checkpoint_keys(
+        self,
+        token_ids: list[int],
+        include_tail: bool = False,
+        request_configs: Optional[dict] = None,
+    ) -> tuple[list[Any], list[int]]:
+        """Build sparse keys for Mamba checkpoint frontiers."""
+        hashes, logical_lengths = self._build_mamba_checkpoint_hashes(
+            token_ids,
+            include_tail=include_tail,
+            request_configs=request_configs,
+        )
+        if not hashes:
+            return [], []
+        token_database = self._get_token_database()
+        keys = [
+            token_database.make_key_by_hash(hash_val, request_configs)
+            for hash_val in hashes
+        ]
+        return keys, logical_lengths
+
+    def _get_current_mamba_checkpoint_length(
+        self,
+        total_tokens: int,
+        include_tail: bool = False,
+    ) -> Optional[int]:
+        """Return the terminal checkpoint length materialized by the current save event."""
+        checkpoint_lengths = self._get_mamba_checkpoint_lengths(
+            total_tokens,
+            include_tail=include_tail,
+        )
+        if not checkpoint_lengths or checkpoint_lengths[-1] != total_tokens:
+            return None
+        return total_tokens
+
+    def _build_mamba_checkpoint_key_for_length(
+        self,
+        token_ids: list[int],
+        checkpoint_length: int,
+        request_configs: Optional[dict] = None,
+        include_tail: bool = False,
+    ) -> Optional[Any]:
+        """Build the sparse key for an exact Mamba checkpoint length."""
+        keys, logical_lengths = self._build_mamba_checkpoint_keys(
+            token_ids[:checkpoint_length],
+            include_tail=include_tail,
+            request_configs=request_configs,
+        )
+        for key, logical_length in zip(keys, logical_lengths, strict=False):
+            if logical_length == checkpoint_length:
+                return key
+        return None
+
+    def _lookup_longest_mamba_checkpoint_hit(
+        self,
+        req_id: str,
+        group_idx: int,
+        token_ids: list[int],
+        request_configs: Optional[dict],
+        max_cache_hit_length: int,
+        alias_ids: list[str],
+    ) -> Optional[int]:
+        """Probe Mamba checkpoints from long to short under a current hit bound."""
+        assert self.lookup_client is not None
+
+        bounded_tokens = token_ids[:max_cache_hit_length]
+        group_request_configs = self._get_group_request_configs(
+            request_configs,
+            group_idx,
+        )
+        hashes, logical_lengths = self._build_mamba_checkpoint_hashes(
+            bounded_tokens,
+            include_tail=(max_cache_hit_length == len(token_ids)),
+            request_configs=group_request_configs,
+        )
+        if not hashes:
+            return 0
+
+        group_lookup_id = self._get_group_lookup_id(req_id, group_idx)
+        for hash_val, logical_length in reversed(
+            list(zip(hashes, logical_lengths, strict=False))
+        ):
+            probe_lookup_id = f"{group_lookup_id}:probe:{logical_length}"
+            alias_ids.append(probe_lookup_id)
+            group_hit = self.lookup_client.lookup_cache(lookup_id=probe_lookup_id)
+            if group_hit == -1:
+                group_hit = self.lookup_client.lookup(
+                    lookup_id=probe_lookup_id,
+                    hashes=[hash_val],
+                    offsets=[logical_length],
+                    request_configs=group_request_configs,
+                )
+            if group_hit is None:
+                return None
+            if group_hit >= logical_length:
+                return logical_length
+
+        return 0
+
+    def _lookup_hybrid_hit_tokens(
+        self,
+        req_id: str,
+        token_ids: list[int],
+        request_configs: Optional[dict],
+    ) -> Optional[int]:
+        """Lookup hybrid KV groups with a vLLM-style fixed-point reduction.
+
+        This follows the same logic as kv_cache_coordinator.find_longest_cache_hit:
+        1. First query all dense (full attention) groups to establish length A
+        2. Use length A as max_cache_hit_length to query mamba groups
+        3. If mamba reduces the length, adjust dense expectations (downward-closed)
+        4. Iterate until convergence
+        """
+        assert self.lookup_client is not None
+        alias_ids: list[str] = []
+        dense_hits: dict[int, int] = {}
+        dense_group_ids = [
+            group_idx
+            for group_idx in range(len(self.kv_cache_groups))
+            if group_idx not in self.mamba_group_indices
+        ]
+        mamba_group_ids = sorted(self.mamba_group_indices)
+        hit_length = len(token_ids)
+
+        # Simple hybrid: 1 dense + 1 mamba, one iteration suffices
+        is_simple_hybrid = len(dense_group_ids) == 1 and len(mamba_group_ids) == 1
+
+        while True:
+            curr_hit_length = hit_length
+
+            # Step 1: Query all dense (full attention) groups first
+            # Dense groups have downward-closed property: if length L is cached,
+            # then all tokens < L are also cached
+            for group_idx in dense_group_ids:
+                lookup_id = self._get_group_lookup_id(req_id, group_idx)
+                alias_ids.append(lookup_id)
+                group_hit = dense_hits.get(group_idx)
+
+                if group_hit is None:
+                    # First time: query from remote
+                    group_request_configs = self._get_group_request_configs(
+                        request_configs,
+                        group_idx,
+                    )
+                    group_hit = self.lookup_client.lookup_cache(lookup_id=lookup_id)
+                    if group_hit == -1:
+                        group_hit = self.lookup_client.lookup(
+                            lookup_id=lookup_id,
+                            token_ids=token_ids,
+                            request_configs=group_request_configs,
+                        )
+                    if group_hit is None:
+                        self._register_lookup_aliases(
+                            req_id, list(dict.fromkeys(alias_ids))
+                        )
+                        return None
+                    dense_hits[group_idx] = group_hit
+                else:
+                    # Reuse cached result: if curr_hit_length < previous hit_length,
+                    # we can directly use curr_hit_length (downward-closed property)
+                    group_hit = min(group_hit, curr_hit_length)
+
+                curr_hit_length = min(curr_hit_length, group_hit)
+
+            # Step 2: Query mamba groups with max_cache_hit_length from dense
+            # Mamba align mode only caches at block boundaries, so we need
+            # to find the longest checkpoint hit <= curr_hit_length
+            for group_idx in mamba_group_ids:
+                group_hit = self._lookup_longest_mamba_checkpoint_hit(
+                    req_id=req_id,
+                    group_idx=group_idx,
+                    token_ids=token_ids,
+                    request_configs=request_configs,
+                    max_cache_hit_length=curr_hit_length,
+                    alias_ids=alias_ids,
+                )
+
+                if group_hit is None:
+                    self._register_lookup_aliases(
+                        req_id, list(dict.fromkeys(alias_ids))
+                    )
+                    return None
+                curr_hit_length = min(curr_hit_length, group_hit)
+
+            # Step 3: Check convergence
+            if curr_hit_length >= hit_length:
+                # All groups accept the current length, converged
+                break
+
+            hit_length = curr_hit_length
+
+            # For simple hybrid (1 dense + 1 mamba), one iteration suffices
+            # because dense has downward-closed property
+            if is_simple_hybrid:
+                break
+
+        self._register_lookup_aliases(req_id, list(dict.fromkeys(alias_ids)))
+        return hit_length
 
     def _setup_metrics(self):
         """Setup metrics for monitoring data structures in the connector."""
@@ -705,6 +1147,227 @@ class LMCacheConnectorV1Impl:
                 self.lmcache_engine.metadata.kv_layer_groups_manager
             )
             kv_layer_groups_manager.build_kv_layer_groups(self.kv_caches)
+
+    def _uses_hybrid_group_io(self) -> bool:
+        """Whether this request should use group-aware hybrid IO paths."""
+        return bool(self.mamba_group_indices)
+
+    def _load_hybrid_request(self, request: ReqMeta) -> None:
+        assert self.lmcache_engine is not None
+        assert request.load_spec is not None
+
+        tokens = request.token_ids
+        vllm_cached_tokens = request.load_spec.vllm_cached_tokens
+        lmcache_cached_tokens = request.load_spec.lmcache_cached_tokens
+
+        for group_idx, group_slot_mapping_cpu in enumerate(request.group_slot_mappings):
+            group_kvcaches = self._get_group_kvcaches(group_idx)
+            if not group_kvcaches:
+                continue
+
+            group_cached_tokens = min(
+                lmcache_cached_tokens,
+                len(group_slot_mapping_cpu),
+                len(tokens),
+            )
+            if group_cached_tokens <= 0:
+                continue
+
+            group_request_configs = self._get_group_request_configs(
+                request.request_configs,
+                group_idx,
+            )
+            group_slot_mapping = group_slot_mapping_cpu[:group_cached_tokens].to(
+                self.device
+            )
+            group_lookup_id = self._get_group_lookup_id(request.req_id, group_idx)
+
+            if group_idx in self.mamba_group_indices:
+                group_block_size = (
+                    request.group_block_sizes[group_idx]
+                    if group_idx < len(request.group_block_sizes)
+                    else self._block_size
+                )
+                if group_cached_tokens <= vllm_cached_tokens or group_cached_tokens < group_block_size:
+                    continue
+
+                key = self._build_mamba_checkpoint_key_for_length(
+                    tokens,
+                    group_cached_tokens,
+                    include_tail=True,
+                    request_configs=group_request_configs,
+                )
+                if key is None:
+                    logger.error(
+                        "Hybrid load request=%s group=%d has no checkpoint key for length %d",
+                        request.req_id,
+                        group_idx,
+                        group_cached_tokens,
+                    )
+                    continue
+
+                payload_start = group_cached_tokens - group_block_size
+                payload_end = group_cached_tokens
+                ret_mask = self.lmcache_engine.retrieve_by_keys(
+                    tokens[:group_cached_tokens],
+                    keys=[key],
+                    starts=[payload_start],
+                    ends=[payload_end],
+                    lookup_id=group_lookup_id,
+                    kvcaches=group_kvcaches,
+                    slot_mapping=group_slot_mapping,
+                    req_id=group_lookup_id,
+                )
+                logger.info(
+                    "Hybrid load request=%s group=%d type=mamba hit=%d loaded=%d",
+                    request.req_id,
+                    group_idx,
+                    group_cached_tokens,
+                    int(ret_mask.sum().item()),
+                )
+            else:
+                token_mask = torch.ones(group_cached_tokens, dtype=torch.bool)
+                masked_token_count = (
+                    vllm_cached_tokens
+                    // self._lmcache_chunk_size
+                    * self._lmcache_chunk_size
+                )
+                token_mask[: min(masked_token_count, group_cached_tokens)] = False
+                ret_mask = self.lmcache_engine.retrieve(
+                    tokens[:group_cached_tokens],
+                    token_mask[:group_cached_tokens],
+                    kvcaches=group_kvcaches,
+                    slot_mapping=group_slot_mapping,
+                    request_configs=group_request_configs,
+                    req_id=group_lookup_id,
+                )
+                logger.info(
+                    "Hybrid load request=%s group=%d type=full_attn hit=%d loaded=%d",
+                    request.req_id,
+                    group_idx,
+                    group_cached_tokens,
+                    int(ret_mask.sum().item()),
+                )
+
+    def _save_hybrid_request(self, request: ReqMeta) -> None:
+        assert self.lmcache_engine is not None
+
+        save_spec = request.save_spec
+        if (save_spec is None or not save_spec.can_save) and self.kv_role != "kv_producer":
+            return
+
+        token_ids = request.token_ids
+        if not token_ids:
+            return
+
+        if self.kv_role == "kv_producer":
+            skip_leading_tokens = 0
+        else:
+            assert save_spec is not None
+            skip_leading_tokens = save_spec.skip_leading_tokens
+            if request.disagg_spec:
+                skip_leading_tokens = min(
+                    skip_leading_tokens,
+                    request.disagg_spec.num_transferred_tokens,
+                )
+
+        for group_idx, group_slot_mapping_cpu in enumerate(request.group_slot_mappings):
+            group_kvcaches = self._get_group_kvcaches(group_idx)
+            if not group_kvcaches:
+                continue
+
+            group_token_count = min(len(token_ids), len(group_slot_mapping_cpu))
+            if group_token_count <= 0:
+                continue
+
+            group_request_configs = self._get_group_request_configs(
+                request.request_configs,
+                group_idx,
+            )
+            group_slot_mapping = group_slot_mapping_cpu[:group_token_count].to(
+                self.device
+            )
+
+            if group_idx in self.mamba_group_indices:
+                checkpoint_length = self._get_current_mamba_checkpoint_length(
+                    group_token_count,
+                    include_tail=request.is_last_prefill,
+                )
+                if checkpoint_length is None or checkpoint_length <= skip_leading_tokens:
+                    continue
+
+                group_block_size = (
+                    request.group_block_sizes[group_idx]
+                    if group_idx < len(request.group_block_sizes)
+                    else self._block_size
+                )
+                if checkpoint_length < group_block_size:
+                    continue
+
+                checkpoint_key = self._build_mamba_checkpoint_key_for_length(
+                    token_ids,
+                    checkpoint_length,
+                    include_tail=request.is_last_prefill,
+                    request_configs=group_request_configs,
+                )
+                if checkpoint_key is None:
+                    continue
+
+                sparse_start = checkpoint_length - group_block_size
+                sparse_end = checkpoint_length
+                self.lmcache_engine.store_by_keys(
+                    token_ids[:checkpoint_length],
+                    [checkpoint_key],
+                    [sparse_start],
+                    [sparse_end],
+                    kvcaches=group_kvcaches,
+                    slot_mapping=group_slot_mapping[:checkpoint_length],
+                    request_configs=group_request_configs,
+                    req_id=request.req_id,
+                )
+                logger.info(
+                    "Hybrid save request=%s group=%d type=mamba checkpoint=%d",
+                    request.req_id,
+                    group_idx,
+                    checkpoint_length,
+                )
+            else:
+                group_skip_leading_tokens = min(skip_leading_tokens, group_token_count)
+                group_skip_leading_tokens = (
+                    group_skip_leading_tokens
+                    // self._lmcache_chunk_size
+                    * self._lmcache_chunk_size
+                )
+                if group_skip_leading_tokens == group_token_count:
+                    continue
+
+                store_mask = torch.ones(group_token_count, dtype=torch.bool)
+                store_mask[:group_skip_leading_tokens] = False
+                self.lmcache_engine.store(
+                    token_ids[:group_token_count],
+                    mask=store_mask,
+                    kvcaches=group_kvcaches,
+                    slot_mapping=group_slot_mapping,
+                    offset=group_skip_leading_tokens,
+                    transfer_spec=request.disagg_spec if group_idx == 0 else None,
+                    request_configs=group_request_configs,
+                    req_id=request.req_id,
+                )
+                logger.info(
+                    "Hybrid save request=%s group=%d type=full_attn saved=%d",
+                    request.req_id,
+                    group_idx,
+                    group_token_count - group_skip_leading_tokens,
+                )
+
+        if (
+            save_spec is not None
+            and get_pp_group().is_last_rank
+            and self.kv_role != "kv_consumer"
+        ):
+            save_spec.skip_leading_tokens = len(token_ids)
+            if request.disagg_spec:
+                request.disagg_spec.num_transferred_tokens = len(token_ids)
 
     # TODO(chunxiaozheng): in the latest lmcache_connector, we use `register_kv_caches`
     #  to init self.kv_caches, we keep it in order to be compatible with old versions
@@ -806,6 +1469,9 @@ class LMCacheConnectorV1Impl:
             token_mask[:masked_token_count] = False
 
             lmcache_cached_tokens = request.load_spec.lmcache_cached_tokens
+            if self._uses_hybrid_group_io():
+                self._load_hybrid_request(request)
+                continue
             if self.use_layerwise:
                 if idx == last_idx:
                     sync = True
@@ -831,7 +1497,7 @@ class LMCacheConnectorV1Impl:
                     # NOTE: retrieve for two layers at the first layer
                     next(layerwise_retriever)
                     next(layerwise_retriever)
-                    self.layerwise_retrievers.append(layerwise_retriever)
+                    self.layerwise_retrievers.append(("all", layerwise_retriever))
             else:
                 ret_token_mask = self.lmcache_engine.retrieve(
                     tokens[:lmcache_cached_tokens],
@@ -955,16 +1621,24 @@ class LMCacheConnectorV1Impl:
             layer_name: the name of that layer
         """
         if self.layerwise_retrievers:
-            logger.debug(f"Waiting for layer {self.current_layer} to be loaded")
+            logger.debug("Waiting for layer %s to be loaded", self.current_layer)
 
         # Wait for the layer to be loaded
-        for layerwise_retriever in self.layerwise_retrievers:
+        for layerwise_retriever_tuple in self.layerwise_retrievers:
+            # Unpack the tuple: (layer_type, retriever)
+            if isinstance(layerwise_retriever_tuple, tuple):
+                layer_type, layerwise_retriever = layerwise_retriever_tuple
+            else:
+                # Backward compatibility: old format without tuple
+                layerwise_retriever = layerwise_retriever_tuple
+                layer_type = "all"
+
             ret_token_mask = next(layerwise_retriever)
 
             if self.current_layer == self.num_layers - 1:
                 assert ret_token_mask is not None
                 num_retrieved_tokens = ret_token_mask.sum().item()
-                logger.info(f"Retrieved {num_retrieved_tokens} tokens")
+                logger.info("Retrieved %s tokens from %s layers", num_retrieved_tokens, layer_type)
 
         if self.layerwise_retrievers:
             self.current_layer += 1
@@ -1004,6 +1678,23 @@ class LMCacheConnectorV1Impl:
             return
         connector_metadata = self._parent._get_connector_metadata()
         assert isinstance(connector_metadata, LMCacheConnectorMetadata)
+
+        if self._uses_hybrid_group_io():
+            for request in connector_metadata.requests:
+                token_len = len(request.token_ids)
+                if token_len % self._get_mamba_alignment_tokens() != 0:
+                    logger.error(
+                        "Hybrid save request=%s has token length %d not divisible by mamba alignment tokens %d, the state is not aligned with full attention",
+                        request.req_id,
+                        token_len,
+                        self._get_mamba_alignment_tokens(),
+                    )
+                    continue
+                if request.req_id in self._hybrid_saved_reqs:
+                    continue
+                self._save_hybrid_request(request)
+                self._hybrid_saved_reqs.add(request.req_id)
+            return
 
         assert len(self.kv_caches) > 0
 
@@ -1084,6 +1775,14 @@ class LMCacheConnectorV1Impl:
             # Don't do save if the role is kv_consumer
             return
 
+        if self._uses_hybrid_group_io():
+            for request in connector_metadata.requests:
+                self._clear_lookup_aliases(request.req_id)
+                if self.lmcache_engine is not None:
+                    self.lmcache_engine.lookup_unpin(request.req_id)
+            self._hybrid_saved_reqs.clear()
+            return
+
         if self.use_layerwise:
             for request in connector_metadata.requests:
                 layerwise_storer = self._layerwise_save_storers.pop(
@@ -1093,6 +1792,7 @@ class LMCacheConnectorV1Impl:
                     next(layerwise_storer)
                 # unpin the kv caches according to req_id
                 self.lmcache_engine.lookup_unpin(request.req_id)
+                self._clear_lookup_aliases(request.req_id)
             return
 
         assert len(self.kv_caches) > 0
@@ -1103,6 +1803,7 @@ class LMCacheConnectorV1Impl:
         for request in connector_metadata.requests:
             # unpin the kv caches according to req_id
             self.lmcache_engine.lookup_unpin(request.req_id)
+            self._clear_lookup_aliases(request.req_id)
 
             save_spec = request.save_spec
             if (
@@ -1268,11 +1969,18 @@ class LMCacheConnectorV1Impl:
             if self.skip_last_n_tokens > 0:
                 token_ids = token_ids[: -self.skip_last_n_tokens]
 
-            num_external_hit_tokens = self.lookup_client.lookup(
-                token_ids,
-                lookup_id=req_id,
-                request_configs=request_configs,
-            )
+            if self.mamba_group_indices:
+                num_external_hit_tokens = self._lookup_hybrid_hit_tokens(
+                    req_id=req_id,
+                    token_ids=token_ids,
+                    request_configs=request_configs,
+                )
+            else:
+                num_external_hit_tokens = self.lookup_client.lookup(
+                    token_ids,
+                    lookup_id=req_id,
+                    request_configs=request_configs,
+                )
 
         if num_external_hit_tokens is None:
             logger.debug(
@@ -1327,6 +2035,11 @@ class LMCacheConnectorV1Impl:
             vllm_cached_tokens=num_computed_tokens,
             lmcache_cached_tokens=num_external_hit_tokens,
             can_load=False,
+            mamba_alignment_tokens=(
+                self._get_mamba_alignment_tokens()
+                if self.mamba_group_indices
+                else None
+            ),
         )
 
         if below_min_retrieve or need_to_allocate <= 0:
@@ -1351,6 +2064,7 @@ class LMCacheConnectorV1Impl:
         # successfully scheduled.
         assert self.lookup_client is not None
         self.lookup_client.clear_lookup_status(request.request_id)
+        self._clear_lookup_aliases(request.request_id)
 
         kv_transfer_params = (
             request.kv_transfer_params
@@ -1473,6 +2187,8 @@ class LMCacheConnectorV1Impl:
                 load_spec=load_spec,
                 discard_partial_chunks=self._discard_partial_chunks,
                 save_decode_cache=self.config.save_decode_cache,
+                group_block_sizes=self.group_block_sizes,
+                mamba_group_indices=tuple(sorted(self.mamba_group_indices)),
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
@@ -1519,6 +2235,8 @@ class LMCacheConnectorV1Impl:
                     load_spec=load_spec,
                     discard_partial_chunks=self._discard_partial_chunks,
                     save_decode_cache=self.config.save_decode_cache,
+                    group_block_sizes=self.group_block_sizes,
+                    mamba_group_indices=tuple(sorted(self.mamba_group_indices)),
                 )
                 if req_meta is not None:
                     meta.add_request(req_meta)
@@ -1628,6 +2346,8 @@ class LMCacheConnectorV1Impl:
                 load_spec=load_spec,
                 discard_partial_chunks=self._discard_partial_chunks,
                 save_decode_cache=self.config.save_decode_cache,
+                group_block_sizes=self.group_block_sizes,
+                mamba_group_indices=tuple(sorted(self.mamba_group_indices)),
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
@@ -1647,6 +2367,8 @@ class LMCacheConnectorV1Impl:
             self, "_layerwise_save_storers"
         ):
             self._layerwise_save_storers.pop(request.request_id, None)
+        self._hybrid_saved_reqs.discard(request.request_id)
+        self._clear_lookup_aliases(request.request_id)
 
         # Cleanup if request was aborted
         if request.status == RequestStatus.FINISHED_ABORTED and self.async_loading:
@@ -1668,6 +2390,287 @@ class LMCacheConnectorV1Impl:
             return_params = {
                 "first_tok": request._output_token_ids[0],
             }
+
+        return False, return_params
+
+    def _build_slot_mapping_for_blocks(
+        self,
+        block_ids: list[int],
+        block_size: int,
+        aligned_token_len: int,
+    ) -> torch.Tensor:
+        """Build slot mapping tensor for given block IDs.
+
+        Args:
+            block_ids: List of block IDs to map
+            block_size: Size of each block
+            aligned_token_len: Total number of tokens to map
+
+        Returns:
+            Tensor mapping token positions to slots
+        """
+        return _build_slot_mapping_from_block_ids(
+            block_ids,
+            block_size,
+            aligned_token_len,
+        ).to(self.device)
+
+    @_lmcache_nvtx_annotate
+    def request_finished_all_groups(
+        self,
+        request: "Request",
+        block_ids: tuple[list[int], ...],
+    ) -> tuple[bool, Optional[dict[str, Any]]]:
+        """
+        Called when a request has finished for all kv cache groups,
+        before its blocks are freed for each group.
+
+        For Hybrid models with Mamba layers:
+        - Full Attention groups: save all tokens
+        - Mamba groups (mode='align'): save only up to the last aligned boundary
+        - Mamba groups (other modes): skip saving to remote KV
+
+        Args:
+            request: The finished request
+            block_ids: Block IDs for each KV cache group
+
+        Returns:
+            Tuple of (should_block_return, kv_transfer_params)
+        """
+        params = (
+            request.kv_transfer_params
+            if hasattr(request, "kv_transfer_params")
+            else None
+        )
+        return_params = None
+
+        # NOTE: Used to stream back the first token for disagg prefill
+        if params is not None and "ret_first_tok" in params:
+            return_params = {
+                "first_tok": request._output_token_ids[0],
+            }
+
+        # Skip if no KV cache config
+        if self._vllm_config.kv_cache_config is None:
+            return False, return_params
+
+        # Skip if no engine (scheduler role)
+        if self.lmcache_engine is None:
+            return False, return_params
+
+        # Skip if consumer role
+        if self.kv_role == "kv_consumer":
+            return False, return_params
+
+        from vllm.v1.kv_cache_interface import MambaSpec, FullAttentionSpec
+
+        # Process each group independently
+        kv_cache_config = self._vllm_config.kv_cache_config
+        pending_puts = []
+        base_request_configs = extract_request_configs(
+            getattr(request, "sampling_params", None)
+        )
+
+        for group_idx, (group_block_ids, kv_cache_group) in enumerate(
+            zip(block_ids, kv_cache_config.kv_cache_groups)
+        ):
+            group_spec = kv_cache_group.kv_cache_spec
+            is_mamba = isinstance(group_spec, MambaSpec)
+            is_full_attn = isinstance(group_spec, (FullAttentionSpec,))
+
+            # Determine if we should save this group
+            should_save = True
+            if is_mamba:
+                mamba_spec = group_spec
+                if mamba_spec.mamba_cache_mode != "align":
+                    # Skip Mamba layers that are not in align mode
+                    logger.debug(
+                        "request_finished_all_groups: Skipping Mamba group %d "
+                        "(mode='%s') for request %s",
+                        group_idx,
+                        mamba_spec.mamba_cache_mode,
+                        request.request_id,
+                    )
+                    should_save = False
+
+            if not should_save:
+                continue
+
+            # Get token IDs for this request
+            token_ids = request.token_ids
+            if not token_ids:
+                continue
+
+            group_request_configs = self._get_group_request_configs(
+                base_request_configs,
+                group_idx,
+            )
+
+            # Get skip_leading_tokens from request's save_spec if available
+            # This tracks how many tokens have already been saved in previous steps
+            skip_leading_tokens = 0
+            if hasattr(request, 'save_spec') and request.save_spec is not None:
+                skip_leading_tokens = getattr(request.save_spec, 'skip_leading_tokens', 0)
+                # Align to chunk size (same logic as in save_kv_layer)
+                skip_leading_tokens = (
+                    skip_leading_tokens // self._lmcache_chunk_size
+                    * self._lmcache_chunk_size
+                )
+
+            # Calculate how many tokens to save
+            block_size = group_spec.block_size
+            num_blocks = len(group_block_ids)
+            num_tokens_with_blocks = num_blocks * block_size
+
+            # Clamp to actual token count
+            num_tokens_with_blocks = min(num_tokens_with_blocks, len(token_ids))
+
+            if num_tokens_with_blocks <= 0:
+                continue
+
+            # Get kv_caches for this group only
+            group_kv_caches = [
+                self.kv_caches[layer_name]
+                for layer_name in kv_cache_group.layer_names
+                if layer_name in self.kv_caches
+            ]
+
+            if not group_kv_caches:
+                continue
+
+            if is_mamba:
+                checkpoint_length = self._get_current_mamba_checkpoint_length(
+                    num_tokens_with_blocks,
+                    include_tail=True,
+                )
+                if checkpoint_length is None or checkpoint_length <= skip_leading_tokens:
+                    continue
+                full_slot_mapping = self._build_slot_mapping_for_blocks(
+                    group_block_ids,
+                    block_size,
+                    checkpoint_length,
+                )
+                checkpoint_key = self._build_mamba_checkpoint_key_for_length(
+                    token_ids,
+                    checkpoint_length,
+                    include_tail=True,
+                    request_configs=group_request_configs,
+                )
+                if checkpoint_key is None or checkpoint_length < block_size:
+                    continue
+
+                sparse_start = checkpoint_length - block_size
+                sparse_end = checkpoint_length
+                self.lmcache_engine.store_by_keys(
+                    token_ids[:checkpoint_length],
+                    [checkpoint_key],
+                    [sparse_start],
+                    [sparse_end],
+                    kvcaches=group_kv_caches,
+                    slot_mapping=full_slot_mapping,
+                    request_configs=group_request_configs,
+                    req_id=request.request_id,
+                )
+                pending_puts.append({
+                    'group_idx': group_idx,
+                    'is_mamba': True,
+                    'num_tokens': sparse_end - sparse_start,
+                    'start_idx': sparse_start,
+                    'end_idx': sparse_end,
+                })
+                continue
+
+            # Skip already saved tokens
+            start_idx = min(skip_leading_tokens, num_tokens_with_blocks)
+            end_idx = num_tokens_with_blocks
+            num_tokens_to_save = end_idx - start_idx
+
+            if num_tokens_to_save <= 0:
+                logger.debug(
+                    "request_finished_all_groups: All tokens already saved "
+                    "(skip=%d, total=%d) for group %d, request %s",
+                    skip_leading_tokens, num_tokens_with_blocks,
+                    group_idx, request.request_id
+                )
+                continue
+
+            # Get the tokens to save (unsaved portion only)
+            tokens_to_save = token_ids[start_idx:end_idx]
+
+            # Build slot mapping for this group (only for unsaved tokens)
+            # Need to map from [start_idx:end_idx] to the corresponding blocks
+            # For block-aligned saving, we need to find which blocks contain these tokens
+            start_block_idx = start_idx // block_size
+            end_block_idx = (end_idx + block_size - 1) // block_size
+            relevant_block_ids = group_block_ids[start_block_idx:end_block_idx]
+
+            group_slot_mapping = self._build_slot_mapping_for_blocks(
+                block_ids=relevant_block_ids,
+                block_size=block_size,
+                aligned_token_len=num_tokens_to_save,
+            )
+
+            logger.info(
+                "request_finished_all_groups: Saving group %d (%s), request=%s, "
+                "tokens=%d-%d (total=%d, skip=%d), blocks=%d-%d",
+                group_idx,
+                "Mamba" if is_mamba else "FullAttn",
+                request.request_id,
+                start_idx, end_idx,
+                num_tokens_with_blocks,
+                skip_leading_tokens,
+                start_block_idx, end_block_idx,
+            )
+
+            # Build store mask (only unsaved tokens are marked as True)
+            store_mask = torch.ones(len(tokens_to_save), dtype=torch.bool, device=self.device)
+
+            try:
+                # Use LMCache's store_layer API for final save
+                # This creates a layerwise storer for the remaining tokens
+                layerwise_storer = self.lmcache_engine.store_layer(
+                    tokens_to_save,
+                    mask=store_mask,
+                    kvcaches=group_kv_caches,
+                    slot_mapping=group_slot_mapping,
+                    offset=start_idx,  # Offset for proper token tracking
+                    sync=True,  # Synchronous for final save
+                    request_configs=group_request_configs,
+                )
+
+                # Execute all layers
+                for _ in range(len(group_kv_caches)):
+                    next(layerwise_storer)
+
+                pending_puts.append({
+                    'group_idx': group_idx,
+                    'is_mamba': is_mamba,
+                    'num_tokens': num_tokens_to_save,
+                    'start_idx': start_idx,
+                    'end_idx': end_idx,
+                })
+
+            except Exception as e:
+                logger.error(
+                    "request_finished_all_groups: Failed to save group %d, "
+                    "request %s: %s",
+                    group_idx,
+                    request.request_id,
+                    e,
+                )
+
+        # Log results for all completed saves
+        if pending_puts:
+            for put_info in pending_puts:
+                logger.info(
+                    "request_finished_all_groups: Saved %d tokens (%d-%d) "
+                    "for group %d (%s)",
+                    put_info['num_tokens'],
+                    put_info['start_idx'],
+                    put_info['end_idx'],
+                    put_info['group_idx'],
+                    "Mamba" if put_info['is_mamba'] else "FullAttn",
+                )
 
         return False, return_params
 

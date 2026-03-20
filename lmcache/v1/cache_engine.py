@@ -739,6 +739,128 @@ class LMCacheEngine:
 
     @_lmcache_nvtx_annotate
     @torch.inference_mode()
+    def store_by_keys(
+        self,
+        tokens: Union[torch.Tensor, list[int]],
+        keys: List[CacheEngineKey],
+        starts: List[int],
+        ends: List[int],
+        **kwargs,
+    ) -> None:
+        """Store explicit payload slices under explicit cache keys.
+
+        This is used by sparse cache layouts such as Mamba align mode, where
+        the logical prefix key and the physical KV payload range are not the
+        same interval.
+        """
+        if not self.is_healthy():
+            logger.warning("LMCache is unhealthy, skipping store_by_keys operation")
+            return
+
+        assert self.gpu_connector is not None, (
+            "gpu_connector is required for store_by_keys operation"
+        )
+        assert self.storage_manager is not None
+        assert len(keys) == len(starts) == len(ends), (
+            "keys, starts, and ends must have the same length."
+        )
+
+        if self._is_passive():
+            logger.debug("rank=%s ignore sparse store", self.metadata.worker_id)
+            return
+
+        num_to_store_tokens = sum(end - start for start, end in zip(starts, ends))
+        if num_to_store_tokens <= 0:
+            return
+
+        self._log_kvcache_for_check(
+            operation="Sparse store",
+            kwargs=kwargs,
+            token_count=num_to_store_tokens,
+            require_req_id=False,
+        )
+
+        if self.is_frozen():
+            logger.debug(
+                "Freeze mode enabled, skipping sparse store for %d tokens",
+                num_to_store_tokens,
+            )
+            return
+
+        store_stats = self.stats_monitor.on_store_request(num_to_store_tokens)
+        memory_objs: List[MemoryObj] = []
+        stored_keys: List[CacheEngineKey] = []
+        stored_starts: List[int] = []
+        stored_ends: List[int] = []
+        tot_kv_size = 0
+        tot_token_num = 0
+
+        with store_stats.profile_process_tokens():
+            for key, start, end in zip(keys, starts, ends, strict=False):
+                num_tokens = end - start
+                if num_tokens <= 0:
+                    continue
+                kv_shapes, kv_dtypes = self._get_store_shapes_and_dtypes(
+                    num_tokens,
+                    kwargs,
+                )
+                memory_obj = self.storage_manager.allocate(
+                    kv_shapes,
+                    kv_dtypes,
+                    busy_loop=self.config.get_extra_config_value(
+                        "force_store_wait", False
+                    ),
+                    fmt=self.fmt,
+                )
+                if memory_obj is None:
+                    logger.warning(
+                        "Local cpu memory under pressure so choosing to store only "
+                        "%d sparse chunks of KV cache.",
+                        len(memory_objs),
+                    )
+                    break
+
+                memory_objs.append(memory_obj)
+                stored_keys.append(key)
+                stored_starts.append(start)
+                stored_ends.append(end)
+                tot_kv_size += memory_obj.get_size()
+                tot_token_num += num_tokens
+
+        if not memory_objs:
+            return
+
+        with store_stats.profile_from_gpu():
+            self.gpu_connector.batched_from_gpu(
+                memory_objs,
+                stored_starts,
+                stored_ends,
+                **kwargs,
+            )
+
+        with store_stats.profile_put():
+            transfer_spec = kwargs.get("transfer_spec")
+            self.storage_manager.batched_put(
+                stored_keys,
+                memory_objs,
+                transfer_spec=transfer_spec,
+            )
+
+        self.stats_monitor.on_store_finished(store_stats, tot_token_num)
+        tot_time = store_stats.time_to_store()
+        logger.info(
+            "[req_id=%s] Stored %d sparse tokens across %d chunks. "
+            "size: %.4f GB, cost %.4f ms, throughput: %.4f GB/s",
+            self._get_req_id(kwargs),
+            tot_token_num,
+            len(stored_keys),
+            tot_kv_size / 1024**3,
+            tot_time * 1000,
+            tot_kv_size / tot_time / 1024**3 if tot_time > 0 else 0,
+        )
+
+    @_lmcache_nvtx_annotate
+    @torch.inference_mode()
     def retrieve(
         self,
         tokens: Union[torch.Tensor, list[int]],
@@ -1031,6 +1153,97 @@ class LMCacheEngine:
             )
 
         yield ret_mask
+
+    @_lmcache_nvtx_annotate
+    @torch.inference_mode()
+    def retrieve_by_keys(
+        self,
+        tokens: Union[torch.Tensor, list[int]],
+        keys: List[CacheEngineKey],
+        starts: List[int],
+        ends: List[int],
+        lookup_id: Optional[str] = None,
+        search_range: Optional[List[str]] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Retrieve explicit payload slices keyed by explicit cache keys."""
+        if not self.is_healthy():
+            logger.warning("LMCache is unhealthy, skipping retrieve_by_keys")
+            return torch.zeros(len(tokens), dtype=torch.bool)
+
+        assert self.gpu_connector is not None, (
+            "gpu_connector is required for retrieve_by_keys operation"
+        )
+        assert self.storage_manager is not None
+        assert len(keys) == len(starts) == len(ends), (
+            "keys, starts, and ends must have the same length."
+        )
+
+        num_required_tokens = sum(end - start for start, end in zip(starts, ends))
+        retrieve_stats = self.stats_monitor.on_retrieve_request(num_required_tokens)
+        ret_mask = torch.zeros(len(tokens), dtype=torch.bool, device="cpu")
+
+        self._log_kvcache_for_check(
+            operation="Sparse retrieve",
+            kwargs=kwargs,
+            token_count=num_required_tokens,
+            require_req_id=True,
+        )
+
+        reordered_chunks: List[ProcessedChunk] = []
+        tot_kv_size = 0
+
+        if not self._is_passive():
+            chunk_infos = list(zip(keys, starts, ends, strict=False))
+            reordered_chunks, tot_kv_size = self._process_chunk_infos_internal(
+                chunk_infos=chunk_infos,
+                ret_mask=ret_mask,
+                search_range=search_range,
+                lookup_id=lookup_id,
+            )
+
+        if self.save_only_first_rank:
+            with retrieve_stats.profile_broadcast():
+                with torch.cuda.stream(self.broadcast_stream):
+                    self._broadcast_or_receive_memory_objs(
+                        reordered_chunks,
+                        ret_mask,
+                    )
+                if not hasattr(self.gpu_connector, "load_stream"):
+                    self.broadcast_stream.synchronize()
+
+        if reordered_chunks:
+            with retrieve_stats.profile_to_gpu():
+                _, memory_objs, chunk_starts, chunk_ends = zip(
+                    *reordered_chunks, strict=False
+                )
+                self.gpu_connector.batched_to_gpu(
+                    list(memory_objs),
+                    list(chunk_starts),
+                    list(chunk_ends),
+                    **kwargs,
+                )
+
+        for key, memory_obj, _, _ in reordered_chunks:
+            if self.remove_after_retrieve and not self._is_passive():
+                self.storage_manager.remove(key)
+            if not self.async_loading:
+                memory_obj.ref_count_down()
+
+        retrieved_tokens = torch.sum(ret_mask)
+        self.stats_monitor.on_retrieve_finished(
+            retrieve_stats,
+            retrieved_tokens,
+        )
+        logger.info(
+            "[req_id=%s] Retrieved %d sparse tokens across %d chunks. "
+            "size: %.4f gb",
+            self._get_req_id(kwargs),
+            retrieved_tokens,
+            len(reordered_chunks),
+            tot_kv_size / 1024**3,
+        )
+        return ret_mask
 
     @_lmcache_nvtx_annotate
     def lookup(
@@ -1577,6 +1790,69 @@ class LMCacheEngine:
 
         return chunks, tot_kv_size
 
+    def _process_chunk_infos_internal(
+        self,
+        chunk_infos: List[Tuple[CacheEngineKey, int, int]],
+        ret_mask: torch.Tensor,
+        search_range: Optional[List[str]] = None,
+        lookup_id: Optional[str] = None,
+    ) -> ProcessTokensInternalResult:
+        """Retrieve explicit chunk infos without re-deriving keys from tokens."""
+        assert self.storage_manager is not None
+
+        tot_kv_size = 0
+        reordered_chunks: List[ProcessedChunk] = []
+
+        if (
+            lookup_id is not None
+            and lookup_id in self.lookup_pins
+            and len(self.lookup_pins[lookup_id]) == 1
+        ):
+            location = next(iter(self.lookup_pins[lookup_id].keys()))
+            pinned_keys = set(self.lookup_pins[lookup_id][location])
+            block_mapping = {
+                location: [
+                    (key, start, end)
+                    for key, start, end in chunk_infos
+                    if key in pinned_keys
+                ]
+            }
+        else:
+            block_mapping = self.storage_manager.get_block_mapping(chunk_infos)
+
+        last_failed_block_start = None
+        for location, blocks in block_mapping.items():
+            keys = [key for key, _, _ in blocks]
+            memory_objs = self.storage_manager.batched_get(
+                keys=keys,
+                location=location,
+            )
+
+            for (key, start, end), memory_obj in zip(blocks, memory_objs, strict=False):
+                if memory_obj is None:
+                    logger.warning(
+                        "The cache block is in the storage, but it can't be retrieved"
+                    )
+                    if (
+                        last_failed_block_start is None
+                        or last_failed_block_start < start
+                    ):
+                        last_failed_block_start = start
+                    break
+                reordered_chunks.append((key, memory_obj, start, end))
+                tot_kv_size += memory_obj.get_size()
+                ret_mask[start:end] = True
+
+        if last_failed_block_start is not None:
+            ret_mask[last_failed_block_start:] = False
+            reordered_chunks = [
+                (key, memory_obj, start, end)
+                for key, memory_obj, start, end in reordered_chunks
+                if end < last_failed_block_start
+            ]
+
+        return reordered_chunks, tot_kv_size
+
     def _process_tokens_internal(
         self,
         tokens,
@@ -1762,6 +2038,29 @@ class LMCacheEngine:
             return slot_mapping.tolist()
         # At this point, slot_mapping must be List[int]
         return slot_mapping
+
+    def _get_store_shapes_and_dtypes(
+        self,
+        num_tokens: int,
+        kwargs: dict[str, Any],
+    ) -> Tuple[Union[torch.Size, list[torch.Size]], Union[torch.dtype, list[torch.dtype]]]:
+        """Infer storage shapes from the provided KV caches when possible."""
+        kvcaches = kwargs.get("kvcaches")
+        if not kvcaches:
+            return self.metadata.get_shapes(num_tokens), self.metadata.get_dtypes()
+
+        first_kv = kvcaches[0]
+        if first_kv.ndim == 3:
+            kv_size = 1
+            hidden_dim_size = first_kv.shape[-1]
+        else:
+            kv_size = 2
+            hidden_dim_size = first_kv.shape[-2] * first_kv.shape[-1]
+
+        return (
+            torch.Size([kv_size, len(kvcaches), num_tokens, hidden_dim_size]),
+            first_kv.dtype,
+        )
 
     def _log_kvcache_for_check(
         self,

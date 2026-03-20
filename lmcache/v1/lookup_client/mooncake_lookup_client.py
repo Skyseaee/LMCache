@@ -51,14 +51,20 @@ class MooncakeLookupClient(LookupClientInterface):
 
     def lookup(
         self,
-        token_ids: Union[torch.Tensor, list[int]],
-        lookup_id: Optional[str] = None,
+        lookup_id: str,
+        token_ids: Optional[Union[torch.Tensor, list[int]]] = None,
         request_configs: Optional[dict] = None,
+        hashes: Optional[list[int]] = None,
+        offsets: Optional[list[int]] = None,
     ) -> Optional[int]:
-        # process token_ids to cacheengine keys
+        # process token_ids / hashes to cacheengine keys
         keys = []
         ends = []
-        for start, end, key in self.token_database.process_tokens(token_ids):
+        for start, end, key in self.token_database.process_tokens(
+            tokens=token_ids,
+            hashes=hashes,
+            offsets=offsets,
+        ):
             assert isinstance(key, CacheEngineKey)
             keys.append(key.to_string())
             ends.append(end)

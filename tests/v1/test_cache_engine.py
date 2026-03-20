@@ -20,11 +20,14 @@ from lmcache.utils import (
 from lmcache.v1.cache_engine import LMCacheEngineBuilder
 from lmcache.v1.config import LMCacheEngineConfig
 from lmcache.v1.event_manager import EventStatus, EventType
+from lmcache.v1.gpu_connector.mock_gpu_connector import MockGPUConnector
 
 # Local
 from .utils import (
     DummyLMCacheAsyncLookupServer,
     check_paged_kv_cache_equal,
+    create_test_config,
+    create_test_metadata,
     create_gpu_connector,
     dumb_metadata,
     generate_kv_cache_paged_list_tensors,
@@ -131,6 +134,63 @@ def test_paged_same_retrieve_store(save_unfull_chunk, autorelease_v1):
     length = torch.sum(ret_mask)
     assert length == expected_count
     check_paged_kv_cache_equal(retrieved_cache, kv_cache, slot_mapping[:expected_count])
+
+
+def test_sparse_checkpoint_keys_do_not_imply_shorter_prefix_hits(autorelease_v1):
+    instance_id = "test_sparse_mamba_align"
+    config = create_test_config(chunk_size=256, instance_id=instance_id)
+    metadata = create_test_metadata(
+        kv_shape=(4, 2, 256, 8, 128),
+        engine_id=instance_id,
+    )
+    connector = MockGPUConnector(kv_shape=(4, 2, 256, 8, 128))
+
+    engine = autorelease_v1(
+        LMCacheEngineBuilder.get_or_create(
+            instance_id=instance_id,
+            config=config,
+            metadata=metadata,
+            gpu_connector=connector,
+            broadcast_fn=mock_up_broadcast_fn,
+            broadcast_object_fn=mock_up_broadcast_object_fn,
+        )
+    )
+    engine.post_init()
+
+    token_ids = generate_tokens(1024, "cpu", fixed=True).tolist()
+    kv_cache = generate_kv_cache_paged_list_tensors(128, "cpu", block_size=16)
+    slot_mapping = torch.arange(1024, dtype=torch.long)
+    token_database = engine.token_database
+
+    hash_512 = token_database.hash_tokens(token_ids[:512], token_database.get_init_hash())
+    hash_1024 = token_database.hash_tokens(
+        token_ids[512:1024],
+        hash_512,
+    )
+    key_1024 = token_database.make_key_by_hash(hash_1024)
+
+    engine.store_by_keys(
+        token_ids,
+        keys=[key_1024],
+        starts=[1008],
+        ends=[1024],
+        kvcaches=kv_cache,
+        slot_mapping=slot_mapping,
+    )
+    time.sleep(0.2)
+
+    assert engine.lookup(hashes=[hash_512], offsets=[512]) == 0
+    assert engine.lookup(hashes=[hash_1024], offsets=[1024]) == 1024
+
+    ret_mask = engine.retrieve_by_keys(
+        token_ids,
+        keys=[key_1024],
+        starts=[1008],
+        ends=[1024],
+        kvcaches=kv_cache,
+        slot_mapping=slot_mapping,
+    )
+    assert int(ret_mask.sum().item()) == 16
 
 
 @pytest.mark.parametrize("chunk_size", [128, 256])

@@ -85,9 +85,11 @@ class LMCacheLookupClient(LookupClientInterface):
 
     def lookup(
         self,
-        token_ids: Union[torch.Tensor, list[int]],
         lookup_id: str,
+        token_ids: Optional[Union[torch.Tensor, list[int]]] = None,
         request_configs: Optional[dict] = None,
+        hashes: Optional[list[int]] = None,
+        offsets: Optional[list[int]] = None,
     ) -> Optional[int]:
         request_configs_str = ""
         if request_configs is not None and len(request_configs) != 0:
@@ -97,16 +99,20 @@ class LMCacheLookupClient(LookupClientInterface):
         # blending enabled because the blender need the
         # input embedding.
         if not self.enable_blending:
-            hashes = []
-            offsets = []
+            if hashes is None or offsets is None:
+                assert token_ids is not None, (
+                    "token_ids must be provided when hashes/offsets are omitted."
+                )
+                hashes = []
+                offsets = []
 
-            for (
-                start,
-                end,
-                key,
-            ) in self.token_database.process_tokens(token_ids, make_key=False):
-                hashes.append(key)
-                offsets.append(end - start)
+                for (
+                    start,
+                    end,
+                    key,
+                ) in self.token_database.process_tokens(token_ids, make_key=False):
+                    hashes.append(key)
+                    offsets.append(end - start)
 
             # if the token database returns no hashes,
             # return 0
@@ -120,6 +126,9 @@ class LMCacheLookupClient(LookupClientInterface):
                 request_configs_str,
             ]
         else:
+            assert token_ids is not None, (
+                "Blending lookup requires token_ids."
+            )
             msg_buf = [
                 token_ids,
                 lookup_id,

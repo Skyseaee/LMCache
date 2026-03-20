@@ -116,15 +116,19 @@ class ChunkStatisticsLookupClient(LookupClientInterface):
 
     def lookup(
         self,
-        token_ids: Union[torch.Tensor, list[int]],
         lookup_id: str,
+        token_ids: Optional[Union[torch.Tensor, list[int]]] = None,
         request_configs: Optional[dict] = None,
+        hashes: Optional[list[int]] = None,
+        offsets: Optional[list[int]] = None,
     ) -> Optional[int]:
         start_time = time.time()
         result = self.actual_lookup_client.lookup(
-            token_ids,
             lookup_id,
-            request_configs,
+            token_ids=token_ids,
+            request_configs=request_configs,
+            hashes=hashes,
+            offsets=offsets,
         )
         lookup_elapsed = time.time() - start_time
         with self.lock:
@@ -137,6 +141,9 @@ class ChunkStatisticsLookupClient(LookupClientInterface):
             if lookup_id in self.request_seen:
                 return result
             self.request_seen.add(lookup_id)
+
+        if token_ids is None:
+            return result
 
         start_time = time.time()
         self.recorder.record_async(token_ids, lookup_id)
